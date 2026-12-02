@@ -20,6 +20,9 @@ RDA_URL = "https://raw.githubusercontent.com/OpenIntroStat/openintro/main/data/l
 PREDICTORS = ["term_60", "total_debit_limit", "debt_to_income", "dti_squared",
               "verified_income_dummy", "delinq_2y"]
 CUTOFFS = [0.25, 0.30, 0.50]
+# Odds ratios are reported per unit of each predictor. A $1 change in credit limit is
+# too small to read, so that one is also shown per $10,000 (the README's "+34%").
+READABLE_UNIT = {"total_debit_limit": 10_000}
 
 
 def load(path=None):
@@ -57,16 +60,39 @@ def confusion(y, p, cutoff):
                 specificity=tn / (tn + fp), precision=tp / (tp + fp) if tp + fp else float("nan"))
 
 
+def fit_model(train):
+    """Fit the final logistic regression on the training loans."""
+    X_train = sm.add_constant(train[PREDICTORS].astype(float))
+    return sm.Logit(train["gradeA"], X_train).fit(disp=False)
+
+
+def predict(fit, df):
+    """Predicted probability of Grade A for each loan in df."""
+    return fit.predict(sm.add_constant(df[PREDICTORS].astype(float), has_constant="add")).values
+
+
+def auc(y, p):
+    """Area under the ROC curve (Mann-Whitney form): the chance that a random Grade A loan
+    gets a higher predicted probability than a random non-A loan."""
+    y = np.asarray(y)
+    ranks = pd.Series(p).rank().values
+    n1 = y.sum()
+    return (ranks[y == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * (len(y) - n1))
+
+
 def main():
     df = prepare(load(sys.argv[1] if len(sys.argv) > 1 else None))
     train, test = split(df)
     X_train = sm.add_constant(train[PREDICTORS].astype(float))
-    fit = sm.Logit(train["gradeA"], X_train).fit(disp=False)
+    fit = fit_model(train)
 
     print(f"Loans: {len(df):,}  (training {len(train):,}, back-testing {len(test):,})")
     print(f"McFadden pseudo R^2: {fit.prsquared:.4f}   log-likelihood: {fit.llf:.2f}   AIC: {fit.aic:.2f}\n")
     table = pd.DataFrame({"coef": fit.params, "z": fit.tvalues, "p_value": fit.pvalues,
                           "odds_ratio": np.exp(fit.params)})
+    unit = pd.Series({c: READABLE_UNIT.get(c, 1) for c in table.index})
+    table["odds_ratio_per"] = unit.map(lambda u: f"{u:,}")
+    table["readable_odds_ratio"] = np.exp(fit.params * unit)
     print(table.round(6).to_string(), "\n")
 
     rows = []
@@ -78,12 +104,12 @@ def main():
                      "precision": te["precision"], "TN": te["TN"], "FP": te["FP"], "FN": te["FN"], "TP": te["TP"]})
     print(pd.DataFrame(rows).round(4).to_string(index=False))
 
-    # Ranking quality on the back-test set, independent of any cutoff (Mann-Whitney form of AUC)
+    # Ranking quality on the back-test set, independent of any cutoff
     y = test["gradeA"].values
-    p = fit.predict(sm.add_constant(test[PREDICTORS].astype(float))).values
-    ranks = pd.Series(p).rank().values
-    auc = (ranks[y == 1].sum() - y.sum() * (y.sum() + 1) / 2) / (y.sum() * (len(y) - y.sum()))
-    print(f"\nBack-test AUC: {auc:.3f}   (Grade A share in back-test: {y.mean():.1%})")
+    p = predict(fit, test)
+    print(f"\nBack-test AUC: {auc(y, p):.3f}   (Grade A share in back-test: {y.mean():.1%})")
+    # The bar to beat: a "model" that always says "not Grade A"
+    print(f"No-skill accuracy (always predict 'not A'): {1 - y.mean():.1%}")
 
 
 if __name__ == "__main__":
